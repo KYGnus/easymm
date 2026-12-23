@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# build-deb.sh — one-step .deb builder for easymm (no service)
+# Usage: ./build-deb.sh [version]
+# Produces: dist/easymm_<version>_amd64.deb
+# Install with: sudo apt install ./dist/easymm_<version>_amd64.deb
+set -euo pipefail
+
+VERSION="${1:-1.0.0}"
+PKG="easymm"
+ARCH="amd64"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+BUILD="$ROOT/build/deb"
+DIST="$ROOT/dist"
+DEB="$DIST/${PKG}_${VERSION}_${ARCH}.deb"
+
+# ---------- sanity ----------
+command -v dpkg-deb >/dev/null || { echo "dpkg-deb not found (install dpkg)"; exit 1; }
+[ -f "$ROOT/easymm.py" ] || { echo "easymm.py not found next to build-deb.sh"; exit 1; }
+
+# ---------- clean ----------
+rm -rf "$BUILD" "$DEB"
+mkdir -p "$DIST" \
+         "$BUILD/DEBIAN" \
+         "$BUILD/opt/mattermost/bin" \
+         "$BUILD/usr/bin" \
+         "$BUILD/usr/share/doc/$PKG"
+
+# ---------- payload: the app ----------
+cp "$ROOT/easymm.py" "$BUILD/opt/mattermost/bin/easymm.py"
+chmod 0755 "$BUILD/opt/mattermost/bin/easymm.py"
+
+# ---------- payload: the `easymm` command wrapper ----------
+cat >"$BUILD/usr/bin/easymm" <<'EOF'
+#!/bin/sh
+# easymm — launcher for the KYGnus Mattermost GUI
+# Installed by the easymm .deb. Run with:  sudo easymm
+set -e
+
+APP="/opt/mattermost/bin/easymm.py"
+[ -f "$APP" ] || { echo "easymm.py not found at $APP" >&2; exit 1; }
+
+# Sensible defaults; everything can be overridden by exporting the var first.
+: "${MMCTL:=/opt/mattermost/bin/mmctl}"
+: "${MM_CONFIG:=/opt/mattermost/config/config.json}"
+: "${MM_SERVICE:=mattermost}"
+: "${WEBGUI_HOST:=127.0.0.1}"
+: "${WEBGUI_PORT:=8085}"
+export MMCTL MM_CONFIG MM_SERVICE WEBGUI_HOST WEBGUI_PORT
+
+exec python3 "$APP" "$@"
+EOF
+chmod 0755 "$BUILD/usr/bin/easymm"
+
+# docs (optional)
+[ -f "$ROOT/LICENSE" ]   && cp "$ROOT/LICENSE"   "$BUILD/usr/share/doc/$PKG/LICENSE"   || true
+[ -f "$ROOT/README.md" ] && cp "$ROOT/README.md" "$BUILD/usr/share/doc/$PKG/README.md" || true
+chmod 0644 "$BUILD/usr/share/doc/$PKG/"* 2>/dev/null || true
+
+# ---------- DEBIAN/control ----------
+INSTALLED_SIZE=$(du -sk "$BUILD" | awk '{print $1}')
+cat >"$BUILD/DEBIAN/control" <<EOF
+Package: $PKG
+Version: $VERSION
+Section: admin
+Priority: optional
+Architecture: $ARCH
+Installed-Size: $INSTALLED_SIZE
+Depends: python3 (>= 3.10), python3-flask, ca-certificates
+Maintainer: KYGnus <kygnus.co@proton.me>
+Homepage: https://kygnus.github.io
+Description: Web GUI for mmctl — manage Mattermost from the browser
+ Manage users, teams, channels, bots, plugins, config and server status
+ from a browser. Runs on the same host as Mattermost and shells out to
+ mmctl for every action. No background service is installed; run it
+ manually with:  sudo easymm
+EOF
+chmod 0644 "$BUILD/DEBIAN/control"
+
+# ---------- maintainer scripts ----------
+cat >"$BUILD/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+
+# Create unprivileged user (optional — useful if you want to run it as easymm)
+if ! id -u easymm >/dev/null 2>&1; then
+    useradd -r -s /usr/sbin/nologin easymm
+fi
+
+# Let easymm read the Mattermost config if that group exists
+if getent group mattermost >/dev/null 2>&1; then
+    usermod -aG mattermost easymm || true
+fi
+
+# Sanity check: Flask must be importable. If not, tell the user how to fix it.
+if ! python3 -c "import flask" >/dev/null 2>&1; then
+    echo
+    echo "WARNING: python3-flask is not installed."
+    echo "If you used 'dpkg -i', run:"
+    echo "    sudo apt -f install"
+    echo "or reinstall with:"
+    echo "    sudo apt install ./easymm.deb"
+    echo
+fi
+
+cat <<'MSG'
+
+easymm installed.
+
+No service was registered. Run it manually, from anywhere:
+
+  sudo easymm
+
+Then open http://127.0.0.1:8085 and sign in with the one-time password
+printed on the terminal.
+
+MSG
+EOF
+chmod 0755 "$BUILD/DEBIAN/postinst"
+
+cat >"$BUILD/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "purge" ]; then
+    if id -u easymm >/dev/null 2>&1; then
+        userdel easymm >/dev/null 2>&1 || true
+    fi
+fi
+EOF
+chmod 0755 "$BUILD/DEBIAN/postrm"
+
+# ---------- build ----------
+dpkg-deb --build --root-owner-group "$BUILD" "$DEB" >/dev/null
+echo "Built: $DEB"
+echo
+echo "Install with:"
+echo "  sudo apt install ./$DEB"
+echo
+echo "Run with:"
+echo "  sudo easymm"
